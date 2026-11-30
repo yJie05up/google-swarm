@@ -2,22 +2,56 @@
   "version": 1,
   "as_of_seq": 42,
   "updated_at": "2026-11-30T10:30:00Z",
+  "goal": {
+    "title": "Migrate auth service to OAuth2 PKCE",
+    "line": "Backend verified; web client integration currently in progress."
+  },
+  "running_summary": "Web client storage refactor is underway while QA prepares integration checks.",
   "headline": "PKCE backend implemented and passing unit tests; web client integration in progress.",
   "phase": {
     "label": "Verification & Integration",
     "index": 2,
     "total": 3
   },
+  "now": {
+    "coordinator": "Waiting on client update",
+    "token_backend": "Awaiting final branch merge",
+    "web_client": "Refactoring token storage",
+    "qa_verifier": "Preparing integration test suite"
+  },
+  "threads": [
+    {
+      "id": "t-core-auth",
+      "title": "Core PKCE backend",
+      "goal": "Deliver hardened token exchange endpoint.",
+      "now": "Unit tests passed and ready for integration",
+      "workstreams": ["ws-backend"],
+      "attention": ["att-token-expiry"]
+    },
+    {
+      "id": "t-client-sync",
+      "title": "Web client migration",
+      "goal": "Switch frontend SDK to PKCE flow.",
+      "now": "Refactoring local token storage layer",
+      "workstreams": ["ws-client"],
+      "attention": []
+    }
+  ],
   "attention": [
     {
       "id": "att-token-expiry",
       "kind": "decision",
-      "severity": "medium",
+      "severity": "med",
       "title": "Token refresh window duration",
+      "short": {
+        "title": "Pick refresh token TTL",
+        "line": "Backend proposes 15m; client team requested 60m."
+      },
       "why": "Backend suggests 15m while client team requested 60m",
       "refs": [{"seq": 18}, {"seq": 22}, {"member": "token_backend"}],
       "actions": [
-        {"type": "open_conv", "target": "coordinator", "label": "Review Decision"}
+        {"type": "open_conv", "target": "coordinator", "label": "Review Decision"},
+        {"type": "board_post", "target": 22, "label": "Jump to #22"}
       ]
     }
   ],
@@ -25,22 +59,32 @@
     {
       "id": "ws-backend",
       "title": "PKCE Backend Verifier",
+      "short": {
+        "title": "PKCE backend verifier",
+        "line": "Unit tests passed on isolated backend branch."
+      },
       "owners": ["token_backend"],
       "state": "done",
-      "note": "PR merged into local branch; unit tests passing",
+      "progress": {"done": 4, "total": 4},
+      "note": "Unit tests passing on isolated branch",
       "refs": [{"seq": 25}]
     },
     {
       "id": "ws-client",
       "title": "Web Client Storage",
+      "short": {
+        "title": "Web client storage",
+        "line": "Updating login SDK to store PKCE tokens."
+      },
       "owners": ["web_client"],
-      "state": "working",
+      "state": "active",
+      "progress": {"done": 2, "total": 5},
       "note": "Refactoring token local storage layer",
       "refs": [{"seq": 30}]
     }
   ],
   "milestones": [
-    {"id": "m-1", "text": "PKCE backend pass verification", "refs": [{"seq": 25}]}
+    {"id": "m-1", "text": "PKCE backend passed unit verification", "refs": [{"seq": 25}]}
   ],
   "risks": [
     {"id": "r-1", "text": "Clock skew between client and server during token validation", "refs": [{"seq": 15}]}

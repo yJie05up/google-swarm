@@ -1,11 +1,11 @@
 {
   "goal": {
     "title": "Migrate Authentication Service to OAuth2 PKCE",
-    "line": "Decouple legacy session cookies into secure PKCE tokens across web and mobile clients."
+    "line": "Replace legacy session cookies with PKCE tokens across web and mobile."
   },
   "tasks": {
     "token_backend": "Implement PKCE challenge verifier in auth/pkce.go",
-    "web_client": "Update frontend login SDK to store tokens in secure storage",
+    "web_client": "Update frontend login SDK to store tokens securely",
     "qa_verifier": "Run integration test suite against mocked token endpoints"
   },
   "threads": [

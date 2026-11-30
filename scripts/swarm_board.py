@@ -36,6 +36,8 @@ def get_db_path(custom_dir=None):
 
 def init_db(db_path):
     conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=30000;")
     with conn:
         conn.execute("""
             CREATE TABLE IF NOT EXISTS messages (
@@ -188,29 +190,29 @@ def update_member(conn, name, role=None, model=None, state=None, channels=None, 
                 VALUES (?, ?, ?, ?, ?, 0, 0, ?, ?)
             """, (
                 name,
-                role or 'worker',
-                model or 'default',
-                state or 'waiting',
-                json.dumps(channels or ["main"]),
+                role if role is not None else 'worker',
+                model if model is not None else 'default',
+                state if state is not None else 'waiting',
+                json.dumps(channels if channels is not None else ["main"]),
                 now_iso,
-                brief or ''
+                brief if brief is not None else ''
             ))
         else:
             updates = ["last_active_time = ?"]
             params = [now_iso]
-            if role:
+            if role is not None:
                 updates.append("role = ?")
                 params.append(role)
-            if model:
+            if model is not None:
                 updates.append("model = ?")
                 params.append(model)
-            if state:
+            if state is not None:
                 updates.append("state = ?")
                 params.append(state)
-            if channels:
+            if channels is not None:
                 updates.append("channels = ?")
                 params.append(json.dumps(channels))
-            if brief:
+            if brief is not None:
                 updates.append("brief = ?")
                 params.append(brief)
             params.append(name)
@@ -219,33 +221,57 @@ def update_member(conn, name, role=None, model=None, state=None, channels=None, 
 def wait_for_messages(conn, target_name, since=0, timeout_sec=30, poll_interval=1.0, mentions_only=True):
     """
     Polls the board until a message arrives.
-    If mentions_only is True, wakes only if @target_name or @all or a subscribed channel is mentioned.
+    If mentions_only is True, wakes only if @target_name or @all or @#subscribed_channel is mentioned.
+    Non-coordinator/non-monitor/non-narrator members only receive messages from channels in (subscribed | {'main'}).
     """
     start_time = time.time()
     cursor = conn.cursor()
 
-    # Get target's subscribed channels
-    cursor.execute("SELECT channels FROM roster WHERE name = ?", (target_name,))
+    # Get target's subscribed channels and role
+    cursor.execute("SELECT channels, role FROM roster WHERE name = ?", (target_name,))
     row = cursor.fetchone()
     subscribed = set(json.loads(row[0])) if row and row[0] else {"main"}
+    role = row[1] if row and row[1] else "worker"
+    allowed_channels = subscribed | {"main"}
+    is_privileged = (
+        target_name.lower() in ("coordinator", "monitor", "narrator")
+        or role in ("coordinator", "monitor", "narrator")
+    )
 
     while time.time() - start_time < timeout_sec:
-        cursor.execute("SELECT seq, sender, channel, mentions, content, timestamp FROM messages WHERE seq > ? ORDER BY seq ASC", (since,))
+        cursor.execute(
+            "SELECT seq, sender, channel, mentions, content, timestamp FROM messages WHERE seq > ? ORDER BY seq ASC",
+            (since,),
+        )
         msgs = cursor.fetchall()
+        woke = False
         for m in msgs:
             seq, sender, ch, mentions_raw, content, ts = m
+            if not is_privileged and ch not in allowed_channels:
+                continue
             mentions = json.loads(mentions_raw) if mentions_raw else []
             if not mentions_only:
-                # Wakes on any message in subscribed channels
-                if ch in subscribed or ch == 'main':
-                    return read_board(conn, since=since, reader=target_name)
+                woke = True
+                break
             else:
                 # Doorbell wake-up conditions:
                 # 1. Directly mentioned (@target_name)
                 # 2. Broadcast mention (@all)
-                # 3. Channel mention (@#channel) where target is subscribed
-                if target_name.lower() in mentions or 'all' in mentions or f"#{ch}" in mentions:
-                    return read_board(conn, since=since, reader=target_name)
+                # 3. Channel mention (@#subscribed_channel)
+                if (
+                    target_name.lower() in mentions
+                    or 'all' in mentions
+                    or any(f"#{s}" in mentions for s in subscribed)
+                ):
+                    woke = True
+                    break
+
+        if woke:
+            all_msgs = read_board(conn, since=since, reader=target_name)
+            if is_privileged:
+                return all_msgs
+            return [m for m in all_msgs if m["channel"] in allowed_channels]
+
         time.sleep(poll_interval)
 
     return []
@@ -271,10 +297,29 @@ def detect_stall(conn):
     if working_members:
         return {"stalled": False, "reason": f"Members currently working: {[m['name'] for m in working_members]}"}
 
-    # 2. Check coordinator status
+    # 2. Check global coordinator [done] (no @mentions) before flagging unread/mentions
+    cursor.execute("SELECT seq, mentions, content FROM messages WHERE sender = 'coordinator' ORDER BY seq DESC")
+    global_done_seq = None
+    for d_seq, d_mentions_raw, d_content in cursor.fetchall():
+        d_mentions = json.loads(d_mentions_raw) if d_mentions_raw else []
+        if "[done]" in d_content and len(d_mentions) == 0:
+            global_done_seq = d_seq
+            break
+
+    done_found = False
+    if global_done_seq is not None:
+        cursor.execute(
+            "SELECT COUNT(*) FROM messages WHERE seq > ? AND sender NOT IN ('monitor', 'narrator')",
+            (global_done_seq,),
+        )
+        post_done_activity = cursor.fetchone()[0] > 0
+        if not post_done_activity:
+            return {"stalled": False, "reason": "Swarm is in normal idle or completion state"}
+
+    # 2b. Check coordinator status
     coordinator = next((m for m in active_members if m['name'] == 'coordinator'), None)
 
-    # 3. Check for unaddressed posts (posts with no @mentions after coordinator's last_read_seq)
+    # 3. Check for unaddressed posts (posts with no @mentions or addressed to coordinator after coordinator's last_read_seq)
     if coordinator and head_seq > coordinator['last_read_seq']:
         cursor.execute("SELECT seq, sender, mentions, content FROM messages WHERE seq > ? ORDER BY seq ASC", (coordinator['last_read_seq'],))
         unread = cursor.fetchall()
@@ -282,7 +327,7 @@ def detect_stall(conn):
         for u in unread:
             seq, sender, mentions_raw, content = u
             mentions = json.loads(mentions_raw) if mentions_raw else []
-            if not mentions or 'coordinator' not in mentions:
+            if sender not in ('monitor', 'narrator') and ((not mentions and sender != 'coordinator') or ('coordinator' in mentions)):
                 unaddressed.append((seq, sender))
         if unaddressed:
             seqs_str = ", ".join([f"#{seq} ({snd})" for seq, snd in unaddressed])
@@ -292,27 +337,32 @@ def detect_stall(conn):
                 "alert": f"@coordinator [stall] Unaddressed/unread posts since #{coordinator['last_read_seq']}: {seqs_str}. Everyone is parked waiting on your dispatch."
             }
 
-    # 4. Check for unanswered mentions
+    # 4. Check for unanswered mentions (respecting channel isolation for non-privileged members)
     for m in active_members:
         m_name = m['name']
         m_last_post = m['last_post_seq']
+        is_privileged = (
+            m_name.lower() in ('coordinator', 'monitor', 'narrator')
+            or m['role'] in ('coordinator', 'monitor', 'narrator')
+        )
+        allowed_channels = set(m['channels']) | {'main'}
         # Check messages mentioning this member after their last post
-        cursor.execute("SELECT seq, sender, content FROM messages WHERE seq > ? ORDER BY seq ASC", (m_last_post,))
+        cursor.execute("SELECT seq, sender, channel, mentions, content FROM messages WHERE seq > ? ORDER BY seq ASC", (m_last_post,))
         recent_msgs = cursor.fetchall()
-        for r_seq, r_sender, r_content in recent_msgs:
-            mentions = extract_mentions(r_content)
-            if m_name in mentions and r_sender != m_name:
+        for r_seq, r_sender, r_channel, r_mentions_raw, r_content in recent_msgs:
+            if r_sender in ('monitor', 'narrator'):
+                continue
+            if not is_privileged and r_channel not in allowed_channels:
+                continue
+            mentions = json.loads(r_mentions_raw) if r_mentions_raw else extract_mentions(r_content)
+            if m_name.lower() in mentions and r_sender != m_name:
                 return {
                     "stalled": True,
                     "target": m_name,
                     "alert": f"@{m_name} [stall] #{r_seq} from {r_sender} is waiting for your response."
                 }
 
-    # 5. Check if all workers are parked and no one has posted [done]
-    cursor.execute("SELECT seq, content FROM messages ORDER BY seq DESC LIMIT 5")
-    latest_msgs = cursor.fetchall()
-    done_found = any("[done]" in content for _, content in latest_msgs)
-
+    # 5. Check if all workers are parked and coordinator has not posted a global [done] (no @mentions)
     if not done_found and head_seq > 0:
         return {
             "stalled": True,
@@ -353,11 +403,11 @@ def main():
     # roster
     p_roster = subparsers.add_parser("roster", help="View or manage swarm members")
     p_roster.add_argument("--add", help="Add or update member by name")
-    p_roster.add_argument("--role", default="worker", help="Role (worker, verifier, monitor, narrator, coordinator)")
-    p_roster.add_argument("--model", default="default", help="Model assigned to member")
-    p_roster.add_argument("--state", choices=["waiting", "working", "stopped", "killed"], help="Set state")
-    p_roster.add_argument("--channels", default="main", help="Comma-separated channels")
-    p_roster.add_argument("--brief", default="", help="Member initial task brief")
+    p_roster.add_argument("--role", default=None, help="Role (worker, verifier, monitor, narrator, coordinator)")
+    p_roster.add_argument("--model", default=None, help="Model assigned to member")
+    p_roster.add_argument("--state", choices=["waiting", "working", "stopped", "killed"], default=None, help="Set state")
+    p_roster.add_argument("--channels", default=None, help="Comma-separated channels")
+    p_roster.add_argument("--brief", default=None, help="Member initial task brief")
 
     # stall
     p_stall = subparsers.add_parser("check-stall", help="Run stall detection logic")
@@ -365,50 +415,52 @@ def main():
     args = parser.parse_args()
     db_path = get_db_path(args.dir)
     conn = init_db(db_path)
+    try:
+        if args.command == "init":
+            print(f"[Swarm Board] Initialized database at {db_path}")
 
-    if args.command == "init":
-        print(f"[Swarm Board] Initialized database at {db_path}")
+        elif args.command == "post":
+            msg = post_message(conn, args.sender, args.content, args.channel)
+            print(f"Posted #{msg['seq']} [{msg['channel']}] by {msg['sender']}: {msg['content']}")
+            print(json.dumps(msg, ensure_ascii=False))
 
-    elif args.command == "post":
-        msg = post_message(conn, args.sender, args.content, args.channel)
-        print(f"Posted #{msg['seq']} [{msg['channel']}] by {msg['sender']}: {msg['content']}")
-        print(json.dumps(msg, ensure_ascii=False))
-
-    elif args.command == "read":
-        msgs = read_board(conn, since=args.since, channel=args.channel, limit=args.limit, reader=args.reader)
-        print(f"[Swarm Board] Found {len(msgs)} message(s) since #{args.since}:")
-        for m in msgs:
-            print(f"#{m['seq']} [{m['channel']}] {m['sender']}: {m['content']}")
-
-    elif args.command == "wait":
-        msgs = wait_for_messages(
-            conn,
-            args.target_name,
-            since=args.since,
-            timeout_sec=args.timeout,
-            mentions_only=not args.all_messages
-        )
-        if msgs:
-            print(f"[Swarm Board] Woken! {len(msgs)} new message(s):")
+        elif args.command == "read":
+            msgs = read_board(conn, since=args.since, channel=args.channel, limit=args.limit, reader=args.reader)
+            print(f"[Swarm Board] Found {len(msgs)} message(s) since #{args.since}:")
             for m in msgs:
                 print(f"#{m['seq']} [{m['channel']}] {m['sender']}: {m['content']}")
-        else:
-            print(f"[Swarm Board] Timeout ({args.timeout}s): No new waking messages.")
 
-    elif args.command == "roster":
-        if args.add:
-            chs = [c.strip() for c in args.channels.split(",")]
-            update_member(conn, args.add, role=args.role, model=args.model, state=args.state, channels=chs, brief=args.brief)
-            print(f"[Swarm Board] Roster member '{args.add}' updated.")
-        else:
-            roster = get_roster(conn)
-            print(f"[Swarm Board] Current Roster ({len(roster)} members):")
-            for m in roster:
-                print(f"- {m['name']} ({m['role']}) | State: {m['state']} | Model: {m['model']} | Channels: {m['channels']} | Read:#{m['last_read_seq']} Post:#{m['last_post_seq']}")
+        elif args.command == "wait":
+            msgs = wait_for_messages(
+                conn,
+                args.target_name,
+                since=args.since,
+                timeout_sec=args.timeout,
+                mentions_only=not args.all_messages
+            )
+            if msgs:
+                print(f"[Swarm Board] Woken! {len(msgs)} new message(s):")
+                for m in msgs:
+                    print(f"#{m['seq']} [{m['channel']}] {m['sender']}: {m['content']}")
+            else:
+                print(f"[Swarm Board] Timeout ({args.timeout}s): No new waking messages.")
 
-    elif args.command == "check-stall":
-        stall_info = detect_stall(conn)
-        print(json.dumps(stall_info, indent=2, ensure_ascii=False))
+        elif args.command == "roster":
+            if args.add:
+                chs = [c.strip() for c in args.channels.split(",") if c.strip()] if args.channels is not None else None
+                update_member(conn, args.add, role=args.role, model=args.model, state=args.state, channels=chs, brief=args.brief)
+                print(f"[Swarm Board] Roster member '{args.add}' updated.")
+            else:
+                roster = get_roster(conn)
+                print(f"[Swarm Board] Current Roster ({len(roster)} members):")
+                for m in roster:
+                    print(f"- {m['name']} ({m['role']}) | State: {m['state']} | Model: {m['model']} | Channels: {m['channels']} | Read:#{m['last_read_seq']} Post:#{m['last_post_seq']}")
+
+        elif args.command == "check-stall":
+            stall_info = detect_stall(conn)
+            print(json.dumps(stall_info, indent=2, ensure_ascii=False))
+    finally:
+        conn.close()
 
 if __name__ == "__main__":
     main()
