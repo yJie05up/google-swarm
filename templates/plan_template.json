@@ -1,0 +1,25 @@
+{
+  "goal": {
+    "title": "Migrate Authentication Service to OAuth2 PKCE",
+    "line": "Decouple legacy session cookies into secure PKCE tokens across web and mobile clients."
+  },
+  "tasks": {
+    "token_backend": "Implement PKCE challenge verifier in auth/pkce.go",
+    "web_client": "Update frontend login SDK to store tokens in secure storage",
+    "qa_verifier": "Run integration test suite against mocked token endpoints"
+  },
+  "threads": [
+    {
+      "id": "t-core-auth",
+      "title": "Core PKCE Implementation",
+      "goal": "Deliver hardened token exchange endpoint.",
+      "tasks": ["token_backend", "qa_verifier"]
+    },
+    {
+      "id": "t-client-sync",
+      "title": "Web Client Migration",
+      "goal": "Client transparently consumes new token flow.",
+      "tasks": ["web_client"]
+    }
+  ]
+}

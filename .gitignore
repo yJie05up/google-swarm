@@ -1,0 +1,21 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Database
+*.db
+*.sqlite3
+*.sqlite
+swarm_board.db
+
+# OS generated files
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Environment
+.env
+.venv
+env/
+venv/
