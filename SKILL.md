@@ -1,7 +1,7 @@
 ---
 name: google-swarm
-description: Cross-host multi-agent swarm coordination protocol for Google Antigravity, DeepSeek Harness (DSH), OpenAI Codex, Anthropic Claude Code, and generic CLI hosts. Use when coordinating parallel agents on complex tasks via an append-only shared message board, strict role separation (Coordinator, Workers, Verifier, Stall Monitor, optional Narrator), zero-collision file ownership, doorbell mentions (@name), #seq pointers, and anti-stall watchdogs. Trigger on /google-swarm, /swarm (native Antigravity), or parallel multi-agent tasks.
-compatibility: "Follows Agent Skills specification. Native Mode requires Antigravity swarm tools (swarm, post_message, read_board, swarm_wait). Portable Mode works on Claude Code, Codex, DSH, and generic CLI hosts with Python 3.8+ (stdlib only), terminal access, and optional git worktree for workspace isolation."
+description: Cross-host multi-agent swarm coordination protocol for Google Antigravity, DeepSeek Harness (DSH), OpenAI Codex, Anthropic Claude Code, Cursor, Gemini CLI, OpenCode, and generic CLI hosts. Use when coordinating parallel agents on complex tasks via an append-only shared message board, strict role separation (Coordinator, Workers, Verifier, Stall Monitor, optional Narrator), zero-collision file ownership, doorbell mentions (@name), #seq pointers, and anti-stall watchdogs. Trigger on /google-swarm, /swarm (native Antigravity), or parallel multi-agent tasks.
+compatibility: "Follows Agent Skills specification. Native Mode requires Antigravity swarm tools (swarm, post_message, read_board, swarm_wait). Portable Mode works on Claude Code, Codex, DSH, Cursor, Gemini CLI, OpenCode, and generic CLI hosts with Python 3.8+ (stdlib only; use py -3 on Windows when needed), terminal access, and optional git worktree for workspace isolation."
 metadata:
   author: Google DeepMind Antigravity Team & google-swarm contributors
   version: 2.1.0
@@ -20,16 +20,21 @@ Google Swarm 是一套源于 Google DeepMind Antigravity 架构、并遵循 [Age
 
 1. **探测原生蜂群原语**：当前会话是否提供 `swarm`、`post_message`、`read_board`、`swarm_wait` 工具？
    - **是** → 进入 **模式 A（原生 Antigravity Swarm）**。
-2. **探测宿主子代理与终端能力**：若无原生 `swarm` 工具，宿主是否具备子代理/线程委派能力（如 Claude Code `Agent` 工具、Codex subagent/多线程、DSH subagent、非 `/swarm` 会话的 `invoke_subagent`）以及终端执行能力（`python`/`python3`、可选 `git worktree`）？
+2. **探测宿主子代理与终端能力**：若无原生 `swarm` 工具，宿主是否具备子代理/线程委派能力（如 Claude Code `Agent`、Codex `spawn_agent`/多线程、DSH `subagent`、Cursor/OpenCode 子代理、Gemini CLI `invoke_agent`、非 `/swarm` Antigravity `invoke_subagent`）以及终端执行能力（`py -3`/`python3`/`python`、可选 `git worktree`）？
    - **是** → 进入 **模式 B1（宿主子代理 + 便携看板 `scripts/swarm_board.py` + `git worktree`）**，按需加载对应宿主适配器：
      - Google Antigravity: [`adapters/antigravity.md`](adapters/antigravity.md)
      - Anthropic Claude Code: [`adapters/claude-code.md`](adapters/claude-code.md)
      - OpenAI Codex: [`adapters/codex.md`](adapters/codex.md)
      - DeepSeek Harness (DSH): [`adapters/dsh.md`](adapters/dsh.md)
+     - Cursor / Gemini CLI / OpenCode 与全宿主对比：[`references/04_antigravity_vs_portable.md`](references/04_antigravity_vs_portable.md)
 3. **仅具备终端多进程 / Shell 能力**：
    - → 进入 **模式 B2（独立 CLI 蜂群 `scripts/swarm_board.py` + `scripts/swarm_monitor_cron.py`）**，参见 [`references/04_antigravity_vs_portable.md`](references/04_antigravity_vs_portable.md)。
 4. **既无子代理又无终端权限**：
    - 禁止虚构多智能体执行；如实向用户说明能力缺口，降级为本地顺序执行或请求启用终端/子代理权限。
+5. **Worker 工具 / MCP 能力探测与 Pre-Tool Hook 回退守卫（关键）**：
+   - **原生 Worker 工具集可能受限**：例如部分 Antigravity 原生 `/swarm` Worker 可能未挂载宿主 MCP 工具（如 `fastsh`），或执行本地命令时触发工作区 pre-tool hook 拦截。
+   - **Worker 受阻立即上报，严禁硬扛或绕过 Hook**：Worker 接单后先核对自身实际工具与 MCP 列表；若完成任务所需的 MCP/工具缺失或被 pre-tool hook 拒绝，**禁止**静默等待、盲目死循环重试或试图绕过 hook/沙箱检查，必须第一时间在看板发布：`@coordinator [blocked] missing tool/MCP (<name>) or pre-tool hook block; cannot run <step>.`。
+   - **Coordinator 干净回退**：收到工具/MCP 阻断报告后，由 Coordinator 将该切片改派给具备对应 MCP/工具权限的宿主子代理（如 Antigravity `invoke_subagent`、Claude Code `Agent`、Codex `spawn_agent`），并结合 **Portable Mode（`scripts/swarm_board.py`）** 推进，或转由主控端代为处理。
 
 ---
 
@@ -127,12 +132,14 @@ Google Swarm 是一套源于 Google DeepMind Antigravity 架构、并遵循 [Age
    read_board{since: LAST_SEEN_SEQ}
    ```
 
-### 模式 B：跨宿主便携模式 (Claude Code / Codex / DSH / Generic CLI)
+### 模式 B：跨宿主便携模式 (Claude Code / Codex / DSH / Cursor / Gemini CLI / OpenCode / Generic CLI)
 
-在 Claude Code、OpenAI Codex、DSH、Cursor 或通用终端中，结合宿主子代理（或并行会话）、`git worktree` 与零依赖 `scripts/swarm_board.py` 执行（详见各 [`adapters/`](adapters/) 指南）：
+在 Claude Code、OpenAI Codex、DSH、Cursor、Gemini CLI、OpenCode 或通用终端中，结合宿主子代理（或并行会话）、`git worktree` 与零依赖 `scripts/swarm_board.py` 执行（详见 [`adapters/`](adapters/) 与 [`references/04_antigravity_vs_portable.md`](references/04_antigravity_vs_portable.md)）。
+
+> **Windows / POSIX Python 兼容**：Windows 环境下若裸 `python` 指向 Microsoft Store 空别名或不可用，统一改用 `py -3`（如 `py -3 scripts/swarm_board.py ...`）；macOS/Linux 使用 `python3`（或已验证为 3.8+ 的 `python`）。
 
 ```bash
-# 1. 初始化消息总线数据库 (SQLite3，纯 Python 标准库)
+# 1. 初始化消息总线数据库 (SQLite3，纯 Python 标准库；Windows 可用 py -3 替代 python)
 python scripts/swarm_board.py init
 
 # 2. 注册协调者与执行成员
