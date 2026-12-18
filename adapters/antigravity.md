@@ -51,10 +51,23 @@ When a task splits into 2+ independent files, modules, or review streams, evalua
 
 ---
 
-## 4. Non-`/swarm` Fallback
+## 4. Worker Tool/MCP Capability Probe & Hook Guard (Critical)
 
-In regular Antigravity chats where `/swarm` tools (`swarm`, `post_message`, `read_board`, `swarm_wait`) are not injected, fall back to **Portable Mode**:
+Native `/swarm` workers in Antigravity can start with a narrower toolset than the parent conversation—for example, lacking host MCP servers (such as `fastsh`)—or may hit workspace pre-tool hooks that deny direct PowerShell/Bash calls in favor of MCP routing.
 
-1. Initialize the SQLite board: `python scripts/swarm_board.py init`
-2. Spawn subagents via `invoke_subagent` with isolated file ownership (or `git worktree` for parallel code edits).
-3. Have workers post `[done]` and read `#seq` references via `scripts/swarm_board.py`.
+1. **Worker Turn-1 Probe**: Before starting long edits or commands, every worker must check whether required tools/MCPs are present and permitted in its own session.
+2. **Report Blockers Immediately — Never Stall or Bypass Hooks**: If an essential MCP/tool is missing or a pre-tool hook blocks execution, the worker must **NOT** sit idle, spin blind retries, or try to bypass hooks/sandbox rules. Post immediately on the board and yield:
+   ```text
+   @coordinator [blocked] missing MCP/tool (<name>) or pre-tool hook block on <subtask>; need reassignment.
+   ```
+3. **Coordinator Clean Fallback**: When a task requires host MCP tools that native `/swarm` workers lack (or hits worker hook restrictions), reassign that task slice to an MCP-capable host subagent via `invoke_subagent` (paired with **Portable Mode** `scripts/swarm_board.py` if board coordination is still required), or have an MCP-capable agent execute that specific step rather than letting native workers stall.
+
+---
+
+## 5. Non-`/swarm` Fallback
+
+In regular Antigravity chats where `/swarm` tools (`swarm`, `post_message`, `read_board`, `swarm_wait`) are not injected, fall back to **Portable Mode** (on Windows, prefer `py -3` if bare `python` hits the Store alias or is missing):
+
+1. Initialize the SQLite board: `py -3 scripts/swarm_board.py init` (or `python3` on POSIX)
+2. Spawn subagents via `invoke_subagent` with isolated file ownership (`Workspace: "branch"` / `"share"`, or `git worktree` for parallel code edits). Note: verify whether spawned subagents inherit required MCPs before delegating MCP-bound tasks.
+3. Have workers post `[done]` (or `[blocked]`) and read `#seq` references via `scripts/swarm_board.py`.
